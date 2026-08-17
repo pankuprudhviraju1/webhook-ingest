@@ -27,9 +27,18 @@ either suppress a retry after a failed database write or expire too early. The
 migration removes historic duplicate events and rebuilds aggregates from the
 unique calls table.
 
-Recording work uses a service-owned context, logs failures, drains during
-graceful shutdown, and retries durable unprocessed call rows at startup. Cache
-writes are synchronized and startup warms the cache from Postgres.
+Recording work is detached from the request context, logs failures with the call
+identifier (and the event identifier when available), drains during graceful
+shutdown, and retries unprocessed call rows at startup. Cache writes are
+synchronized; stats reads use Postgres as their correctness source and refresh
+the cache, so restarts and multiple service instances cannot return stale local
+totals.
+
+The startup retry is intentionally small: the placeholder database update is
+idempotent, but multiple instances may repeat the simulated recording work, and
+a process can still die while doing it. Real recording processing should use a
+transactional outbox and a durable queue with leases/retries rather than an
+in-process goroutine.
 
 ## At 10,000 webhooks/second
 
