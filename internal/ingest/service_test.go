@@ -3,12 +3,16 @@ package ingest_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/convin/webhook-ingest/internal/ingest"
+	"github.com/convin/webhook-ingest/internal/stats"
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
 
@@ -146,4 +150,22 @@ func TestRecordingProcessingOutlivesRequest(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("recording was not marked processed after the request completed")
+}
+
+func TestFreshServiceReadsDurableStats(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	if resp := post(t, srv.URL+"/webhooks/calls", eventJSON(eventID, callID, accountID)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200", resp.StatusCode)
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	fresh := ingest.New(st, stats.NewCache(), nil, log)
+	got, err := fresh.Stats(context.Background(), accountID)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if got.CallCount != 1 || got.TotalDurationSec != 143 {
+		t.Fatalf("got %+v, want durable count=1 duration=143", got)
+	}
 }

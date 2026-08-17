@@ -31,9 +31,20 @@ func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *S
 	return &Service{store: s, cache: c, rdb: rdb, log: log}
 }
 
-// Stats returns the cached totals for an account.
-func (s *Service) Stats(accountID string) stats.AccountStats {
-	return s.cache.Get(accountID)
+// Stats returns the durable totals for an account and refreshes the local
+// cache. Reading Postgres keeps results correct after restarts and across
+// multiple service instances.
+func (s *Service) Stats(ctx context.Context, accountID string) (stats.AccountStats, error) {
+	durable, err := s.store.AccountStats(ctx, accountID)
+	if err != nil {
+		return stats.AccountStats{}, err
+	}
+	result := stats.AccountStats{
+		CallCount:        durable.CallCount,
+		TotalDurationSec: durable.TotalDurationSec,
+	}
+	s.cache.Set(accountID, result)
+	return result, nil
 }
 
 // WarmCache restores the in-memory read model from its durable Postgres copy.
@@ -119,7 +130,7 @@ func (s *Service) scheduleRecording(rec store.Event) {
 		defer s.wg.Done()
 		// Request contexts are cancelled as soon as the HTTP handler returns.
 		if err := s.processRecording(context.Background(), rec); err != nil {
-			s.log.Error("process recording", "call_id", rec.CallID, "err", err)
+			s.log.Error("process recording", "event_id", rec.EventID, "call_id", rec.CallID, "err", err)
 		}
 	}()
 }
