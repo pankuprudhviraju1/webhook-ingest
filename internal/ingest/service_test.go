@@ -13,6 +13,7 @@ import (
 
 	"github.com/convin/webhook-ingest/internal/ingest"
 	"github.com/convin/webhook-ingest/internal/stats"
+	"github.com/convin/webhook-ingest/internal/store"
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
 
@@ -167,5 +168,66 @@ func TestFreshServiceReadsDurableStats(t *testing.T) {
 	}
 	if got.CallCount != 1 || got.TotalDurationSec != 143 {
 		t.Fatalf("got %+v, want durable count=1 duration=143", got)
+	}
+}
+
+func TestCloseDrainsAcceptedRecordingWork(t *testing.T) {
+	st := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := ingest.New(st, stats.NewCache(), nil, log)
+
+	evt := ingest.Event{
+		EventID: eventID, CallID: callID, AccountID: accountID,
+		Status: "completed", DurationSec: 143,
+		RecordingURL: "https://recordings.example.com/" + callID + ".wav",
+	}
+	if err := svc.Ingest(context.Background(), evt); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := svc.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	assertRecordingProcessed(t, st, callID)
+}
+
+func TestRecoverRecordingsProcessesPendingWork(t *testing.T) {
+	st := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	rec := store.Event{
+		EventID: eventID, CallID: callID, AccountID: accountID,
+		Status: "completed", DurationSec: 143,
+		RecordingURL: "https://recordings.example.com/" + callID + ".wav",
+	}
+	if err := st.UpsertCall(context.Background(), rec); err != nil {
+		t.Fatalf("UpsertCall: %v", err)
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := ingest.New(st, stats.NewCache(), nil, log)
+	if err := svc.RecoverRecordings(context.Background()); err != nil {
+		t.Fatalf("RecoverRecordings: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := svc.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	assertRecordingProcessed(t, st, callID)
+}
+
+func assertRecordingProcessed(t *testing.T, st *store.Store, callID string) {
+	t.Helper()
+	var processed bool
+	if err := st.Pool().QueryRow(context.Background(),
+		`SELECT recording_processed FROM calls WHERE call_id = $1`, callID).Scan(&processed); err != nil {
+		t.Fatalf("read recording status: %v", err)
+	}
+	if !processed {
+		t.Fatal("recording was not processed")
 	}
 }
