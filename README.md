@@ -1,115 +1,72 @@
-# webhook-ingest
+# Idempotent Webhook Ingestion Service
 
-A Go service that receives call-completion webhooks from our telephony provider,
-stores them, and updates per-account call statistics.
+A production-minded Go service that fixes duplicate delivery, partial-write, background-work, restart, and cache-consistency failures in an at-least-once call-webhook pipeline.
 
-It is in production. It is misbehaving.
+![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-source%20of%20truth-4169E1?logo=postgresql&logoColor=white) ![Redis](https://img.shields.io/badge/Redis-connected-DC382D?logo=redis&logoColor=white)
 
-## The incident
+## What was fixed
 
-Last week operations filed this:
+- Atomic idempotency with a unique `event_id` constraint and `INSERT ... ON CONFLICT DO NOTHING`
+- One transaction for the event, call upsert, and account aggregate
+- Background recording work detached from the request context
+- Logged processing failures, graceful draining, and restart recovery
+- Synchronized cache writes and PostgreSQL-backed stats correctness
+- Regression coverage for the failure modes
 
-> Duplicate call records are showing up in the dashboard, and account
-> call-counts are drifting higher than the actual number of calls. Calls are
-> landing but their recordings never get marked processed — and there's nothing
-> in the logs about it. On top of that, every time we deploy, whatever was in
-> flight seems to just disappear.
+The full investigation and trade-offs are documented in [SOLUTION.md](SOLUTION.md).
 
-Nobody has had time to look into it. That's your job.
-
-**The test suite in this repo does not cover everything that's broken.**
-
-## Your task
-
-1. **Find and fix the defects.** Start from the symptoms above. Add tests that
-   demonstrate each problem before you fix it.
-
-2. **Make ingestion idempotent.** Our provider delivers **at least once**: it
-   retries any non-2xx response, and it will occasionally redeliver an event even
-   after a 200. The `event_id` field is stable across redeliveries. Ingesting the
-   same event twice must not double-count anything.
-
-   How you guarantee that is your call. Postgres and Redis are both running and
-   connected. Pick an approach and be ready to defend it.
-
-3. **Write a short document** (`SOLUTION.md`, about half a page):
-   - What was broken, and why
-   - Why you chose your deduplication strategy over the alternatives
-   - What you would change if this had to handle 10,000 webhooks/sec
-
-## Running it
+## Run locally
 
 ```bash
-docker compose up -d --build   # Postgres, Redis, and the service
-curl localhost:8080/healthz    # -> ok
-go test ./...                  # the visible test suite
+git clone https://github.com/pankuprudhviraju1/webhook-ingest.git
+cd webhook-ingest
+docker compose up -d --build
+curl localhost:8080/healthz
+go test ./...
 ```
 
-`make reset` tears everything down, wipes the volumes, and starts fresh.
+Use `make reset` to rebuild the local Postgres and Redis volumes from scratch. Ports are configurable through `.env.example`.
 
-**Already running Postgres or Redis locally?** The published host ports are
-overridable — copy `.env.example` to `.env` and change `APP_PORT`,
-`POSTGRES_PORT`, `REDIS_PORT`, then point `DATABASE_URL` and `REDIS_ADDR` at
-your chosen ports so `go test ./...` finds them.
+## API
 
-Tests run against the Postgres started by Compose, so bring the stack up first.
-They clean up after themselves and are safe to run repeatedly.
-
-Migrations are plain SQL in `migrations/`, applied by Postgres on first start of
-an empty volume. Add new ones as `002_*.sql`, `003_*.sql` and run `make reset`.
-
-## The API
-
-**`POST /webhooks/calls`**
+### `POST /webhooks/calls`
 
 ```json
 {
-  "event_id":      "evt_01H8XK2M9P",
-  "call_id":       "call_9f2ab31c",
-  "account_id":    "acc_123",
-  "status":        "completed",
-  "duration_sec":  143,
+  "event_id": "evt_01H8XK2M9P",
+  "call_id": "call_9f2ab31c",
+  "account_id": "acc_123",
+  "status": "completed",
+  "duration_sec": 143,
   "recording_url": "https://recordings.example.com/9f2ab31c.wav",
-  "occurred_at":   "2026-08-13T09:12:00Z"
+  "occurred_at": "2026-08-13T09:12:00Z"
 }
 ```
 
-`status` is one of `completed`, `failed`, `no_answer`.
+`status` is one of `completed`, `failed`, or `no_answer`.
 
-**`GET /accounts/{account_id}/stats`** — returns the in-memory aggregate. The
-durable copy of the same numbers lives in the `account_stats` table.
+### `GET /accounts/{account_id}/stats`
 
-**`GET /healthz`**
+Returns the durable per-account call aggregate.
+
+### `GET /healthz`
+
+Readiness check for the service.
 
 ## Layout
 
-```
-cmd/server/           entrypoint and wiring
+```text
+cmd/server/           process entrypoint and wiring
 internal/config/      environment configuration
-internal/store/       Postgres repository
-internal/stats/       in-memory per-account totals
-internal/ingest/      webhook ingestion and processing
+internal/store/       PostgreSQL repository and transactions
+internal/stats/       synchronized cache
+internal/ingest/      idempotent ingestion and background processing
 internal/httpapi/     routes and handlers
-internal/redisclient/ Redis connection (connected; nothing uses it yet)
+internal/redisclient/ Redis connection
 internal/testutil/    shared test setup
-migrations/           schema
+migrations/           database invariants and schema changes
 ```
 
-## Ground rules
+## Scaling direction
 
-- **Time box: 4 hours.** We would rather see two defects genuinely understood
-  than four papered over. If you run out of time, say what you would have done
-  next in `SOLUTION.md`.
-- **AI tools are allowed.** Use whatever you normally use. We will spend 30
-  minutes walking through your code together afterwards, so make sure you can
-  explain why every change you kept is correct.
-- Keep the entrypoint at `./cmd/server` and leave the `BUILD_FLAGS` argument in
-  the Dockerfile — our tooling depends on both.
-- The infrastructure works out of the box. If you are fighting Docker for more
-  than fifteen minutes, email us instead of burning your time box on it.
-
-## Submitting
-
-Push to a **public GitHub repository** and send us the link. Commit as you go —
-we read the history, and incremental commits with clear messages tell us more
-than one large final commit.
+At 10,000 webhooks/second, durably append before acknowledgement, partition consumers by account/call, batch database work, and move recording processing to a durable queue with leases, retries, dead-letter handling, and queue-lag metrics.
